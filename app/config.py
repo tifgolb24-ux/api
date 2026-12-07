@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     face_min_size_pixels: int = 80
     face_min_size_ratio: float = 0.10
     face_blur_threshold: float = 80.0
+    face_blur_consensus_ratio: float = 0.50
     face_min_exposure: float = 45.0
     face_max_exposure: float = 210.0
     face_max_clipped_fraction: float = 0.30
@@ -82,6 +83,7 @@ class Settings(BaseSettings):
         "liveness_min_score",
         "depth_min_score",
         "face_min_size_ratio",
+        "face_blur_consensus_ratio",
         "face_max_clipped_fraction",
         "yunet_score_threshold",
         "yunet_nms_threshold",
@@ -97,6 +99,20 @@ class Settings(BaseSettings):
     def positive_match_threshold(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("face_match_threshold must be greater than zero")
+        return value
+
+    @field_validator("face_blur_threshold")
+    @classmethod
+    def positive_blur_threshold(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("face_blur_threshold must be greater than zero")
+        return value
+
+    @field_validator("face_blur_consensus_ratio")
+    @classmethod
+    def positive_blur_consensus_ratio(cls, value: float) -> float:
+        if not 0 < value < 1:
+            raise ValueError("face_blur_consensus_ratio must be between zero and one")
         return value
 
     @model_validator(mode="after")

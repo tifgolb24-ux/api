@@ -43,6 +43,52 @@ class DeterministicSFaceEngine:
             return FrameAnalysisResult(640, 480)
         if image_bytes == b"malformed":
             return FrameAnalysisResult(None, None, errors=["INVALID_IMAGE"])
+        if b"borderline-face" in image_bytes:
+            embedding = (
+                [0.0, 1.0, 0.0, 0.0]
+                if image_bytes.endswith(b"-other")
+                else [1.0, 0.0, 0.0, 0.0]
+            )
+            return FrameAnalysisResult(
+                640,
+                480,
+                faces=[
+                    DetectedFaceResult(
+                        (60, 70, 160, 210),
+                        0.70,
+                        embedding,
+                        ["IMAGE_TOO_BLURRY"],
+                        0.60,
+                    )
+                ],
+            )
+        if b"severe-blur" in image_bytes:
+            return FrameAnalysisResult(
+                640,
+                480,
+                faces=[
+                    DetectedFaceResult(
+                        (60, 70, 160, 210),
+                        0.70,
+                        None,
+                        ["IMAGE_TOO_BLURRY"],
+                        0.40,
+                    )
+                ],
+            )
+        if image_bytes == b"bad-exposure":
+            return FrameAnalysisResult(
+                640,
+                480,
+                faces=[
+                    DetectedFaceResult(
+                        (60, 70, 160, 210),
+                        0.70,
+                        None,
+                        ["BAD_EXPOSURE"],
+                    )
+                ],
+            )
         return FrameAnalysisResult(
             640,
             480,
@@ -190,6 +236,75 @@ def test_raw_enrollment_is_mode_checked_and_descriptors_are_transient(real_clien
         profile = db.scalar(select(FaceProfile).where(FaceProfile.member_id == member["id"]))
         assert all(sample.embedding is None for sample in samples)
         assert profile is not None and profile.embedding_dimension == 4
+
+
+def test_face_cannot_be_enrolled_under_new_member_until_old_profile_is_deleted(real_client):
+    client, _, _ = real_client
+    headers = admin_headers(client)
+    original_member, original_session = create_enrollment(client, headers)
+    for pose in ("FRONT", "LEFT", "RIGHT"):
+        sample = client.post(
+            f"/api/v1/enrollments/sessions/{original_session['id']}/samples?pose_type={pose}",
+            headers={**headers, "Content-Type": "image/jpeg"},
+            content=b"face-one",
+        )
+        assert sample.status_code == 201, sample.text
+    completed = client.post(
+        f"/api/v1/enrollments/sessions/{original_session['id']}/complete",
+        headers=headers,
+    )
+    assert completed.status_code == 200, completed.text
+    with SessionLocal() as db:
+        profile = db.scalar(
+            select(FaceProfile).where(FaceProfile.member_id == original_member["id"])
+        )
+        assert profile is not None
+        profile.embedding = [0.8, 0.6, 0.0, 0.0]
+        db.commit()
+
+    revoked = client.delete(
+        f"/api/v1/members/{original_member['id']}/face-profile",
+        headers=headers,
+        params={"reason": "Member requested removal"},
+    )
+    assert revoked.status_code == 204
+
+    _, duplicate_session = create_enrollment(client, headers)
+    for pose in ("FRONT", "LEFT", "RIGHT"):
+        sample = client.post(
+            f"/api/v1/enrollments/sessions/{duplicate_session['id']}/samples?pose_type={pose}",
+            headers={**headers, "Content-Type": "image/jpeg"},
+            content=b"face-one",
+        )
+        assert sample.status_code == 201, sample.text
+
+    duplicate = client.post(
+        f"/api/v1/enrollments/sessions/{duplicate_session['id']}/complete",
+        headers=headers,
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["code"] == "DUPLICATE_BIOMETRIC_REVIEW_REQUIRED"
+
+    with SessionLocal() as db:
+        profile = db.scalar(
+            select(FaceProfile).where(FaceProfile.member_id == original_member["id"])
+        )
+        assert profile is not None and profile.revoked_at is not None
+        samples = db.scalars(
+            select(FaceEnrollmentSample).where(
+                FaceEnrollmentSample.face_profile_id == profile.id
+            )
+        ).all()
+        for sample in samples:
+            db.delete(sample)
+        db.delete(profile)
+        db.commit()
+
+    completed_after_delete = client.post(
+        f"/api/v1/enrollments/sessions/{duplicate_session['id']}/complete",
+        headers=headers,
+    )
+    assert completed_after_delete.status_code == 200, completed_after_delete.text
 
 
 def test_raw_checkin_scopes_models_and_does_not_fabricate_liveness(real_client):
@@ -359,6 +474,7 @@ def test_live_camera_identifies_multiple_faces_without_creating_checkins(real_cl
     assert payload["image_width"] == 640
     assert payload["image_height"] == 480
     assert payload["faces"][0]["registration"] == "REGISTERED"
+    assert payload["faces"][0]["quality_score"] == pytest.approx(0.95)
     assert payload["faces"][0]["member"] == {
         "full_name": member["full_name"],
         "member_code": member["member_code"],
@@ -379,3 +495,112 @@ def test_live_camera_requires_authentication(real_client):
         content=b"two-faces",
     )
     assert response.status_code == 401
+
+
+def test_live_camera_returns_blurry_match_as_candidate_not_registration(real_client):
+    client, _, _ = real_client
+    headers = admin_headers(client)
+    member, session = create_enrollment(client, headers)
+    for pose in ("FRONT", "LEFT", "RIGHT"):
+        response = client.post(
+            f"/api/v1/enrollments/sessions/{session['id']}/samples?pose_type={pose}",
+            headers={**headers, "Content-Type": "image/jpeg"},
+            content=b"face-one",
+        )
+        assert response.status_code == 201
+    completed = client.post(
+        f"/api/v1/enrollments/sessions/{session['id']}/complete", headers=headers
+    )
+    assert completed.status_code == 200
+
+    response = client.post(
+        "/api/v1/live-camera/frames",
+        headers={**headers, "Content-Type": "image/jpeg"},
+        content=b"borderline-face",
+    )
+
+    assert response.status_code == 200, response.text
+    face = response.json()["faces"][0]
+    assert face["registration"] == "UNREGISTERED"
+    assert face["reason_code"] == "IMAGE_TOO_BLURRY"
+    assert face["member"] is None
+    assert face["candidate_member"] == {
+        "full_name": member["full_name"],
+        "member_code": member["member_code"],
+    }
+
+
+def test_live_camera_does_not_return_candidate_for_non_blur_quality_errors(real_client):
+    client, _, _ = real_client
+    headers = admin_headers(client)
+
+    response = client.post(
+        "/api/v1/live-camera/frames",
+        headers={**headers, "Content-Type": "image/jpeg"},
+        content=b"bad-exposure",
+    )
+
+    assert response.status_code == 200, response.text
+    face = response.json()["faces"][0]
+    assert face["registration"] == "UNREGISTERED"
+    assert face["reason_code"] == "BAD_EXPOSURE"
+    assert face["candidate_member"] is None
+
+
+def test_enrollment_accepts_borderline_blur_only_with_three_consistent_frames(real_client):
+    client, _, _ = real_client
+    headers = admin_headers(client)
+    _, session = create_enrollment(client, headers)
+    files = [
+        ("frames[]", (f"frame-{index}.jpg", b"\xff\xd8\xffborderline-face-"+str(index).encode(), "image/jpeg"))
+        for index in range(3)
+    ]
+
+    response = client.post(
+        f"/api/v1/enrollments/sessions/{session['id']}/samples?pose_type=FRONT",
+        headers=headers,
+        files=files,
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["blur_consensus"] is True
+    assert response.json()["accepted_frame_count"] == 3
+    assert response.json()["quality_score"] == pytest.approx(0.70)
+
+
+def test_enrollment_rejects_severe_blur_and_conflicting_frame_groups(real_client):
+    client, _, _ = real_client
+    headers = admin_headers(client)
+    _, session = create_enrollment(client, headers)
+    severe_blur_files = [
+        ("frames[]", (f"severe-{index}.jpg", b"\xff\xd8\xffsevere-blur-"+str(index).encode(), "image/jpeg"))
+        for index in range(3)
+    ]
+
+    severe_response = client.post(
+        f"/api/v1/enrollments/sessions/{session['id']}/samples?pose_type=FRONT",
+        headers=headers,
+        files=severe_blur_files,
+    )
+    assert severe_response.status_code == 422
+    assert severe_response.json()["error"]["code"] == "IMAGE_TOO_BLURRY"
+
+    conflicting_files = [
+        (
+            "frames[]",
+            (
+                f"conflicting-{index}.jpg",
+                b"\xff\xd8\xffborderline-face-"+str(index).encode()
+                + (b"-other" if index >= 3 else b""),
+                "image/jpeg",
+            ),
+        )
+        for index in range(6)
+    ]
+    conflicting_response = client.post(
+        f"/api/v1/enrollments/sessions/{session['id']}/samples?pose_type=FRONT",
+        headers=headers,
+        files=conflicting_files,
+    )
+    assert conflicting_response.status_code == 422
+    assert conflicting_response.json()["error"]["code"] == "IMAGE_TOO_BLURRY"

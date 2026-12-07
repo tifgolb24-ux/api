@@ -1,8 +1,10 @@
 import csv
+import hashlib
 import io
 import math
 import secrets
 from datetime import datetime, timedelta
+from itertools import combinations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
@@ -12,9 +14,10 @@ from sqlalchemy import desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.audit import record_audit
-from app.biometrics import FaceRecognitionEngine, cosine_similarity
+from app.biometrics import FaceRecognitionEngine, RecognitionResult, cosine_similarity
 from app.checkin import CheckinOutcome, CheckinStateMachine, kiosk_response
 from app.config import Settings
 from app.database import Base, as_utc, get_db, utcnow
@@ -121,6 +124,193 @@ async def read_limited_image(request: Request, settings: Settings) -> bytes:
     if not body:
         raise APIError(422, "INVALID_IMAGE", "Image body is empty.")
     return bytes(body)
+
+
+async def read_enrollment_frame_batch(request: Request, settings: Settings) -> list[bytes]:
+    maximum_batch_size = settings.max_sample_bytes * 8 + 65_536
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > maximum_batch_size:
+                raise APIError(413, "IMAGE_TOO_LARGE", "Enrollment frame batch exceeds the limit.")
+        except ValueError as exc:
+            raise APIError(400, "INVALID_CONTENT_LENGTH", "Content-Length is invalid.") from exc
+
+    form = await request.form(
+        max_files=8,
+        max_fields=0,
+        max_part_size=settings.max_sample_bytes,
+    )
+    try:
+        uploads = form.getlist("frames[]") or form.getlist("frames")
+        if not 1 <= len(uploads) <= 8:
+            raise APIError(
+                422,
+                "INVALID_FRAME_COUNT",
+                "Between one and eight JPEG frames are required.",
+            )
+
+        images: list[bytes] = []
+        total_size = 0
+        for upload in uploads:
+            if not isinstance(upload, StarletteUploadFile) or upload.content_type != "image/jpeg":
+                raise APIError(415, "INVALID_IMAGE_TYPE", "Enrollment frames must be JPEG images.")
+            image_bytes = await upload.read(settings.max_sample_bytes + 1)
+            if not image_bytes or len(image_bytes) > settings.max_sample_bytes:
+                raise APIError(413, "IMAGE_TOO_LARGE", "An enrollment frame exceeds the limit.")
+            if not image_bytes.startswith(b"\xff\xd8\xff"):
+                raise APIError(422, "INVALID_IMAGE", "An enrollment frame is not a valid JPEG.")
+            total_size += len(image_bytes)
+            if total_size > settings.max_sample_bytes * 8:
+                raise APIError(413, "IMAGE_TOO_LARGE", "Enrollment frame batch exceeds the limit.")
+            images.append(image_bytes)
+        return images
+    finally:
+        await form.close()
+
+
+def analyze_enrollment_frame_batch(
+    engine: FaceRecognitionEngine,
+    settings: Settings,
+    images: list[bytes],
+) -> tuple[RecognitionResult, int, bool]:
+    clean_frames: list[tuple[bytes, list[float], float, float]] = []
+    borderline_frames: list[tuple[bytes, list[float], float, float]] = []
+    rejected_codes: list[str] = []
+    seen_images: set[str] = set()
+
+    for image_bytes in images:
+        fingerprint = hashlib.sha256(image_bytes).hexdigest()
+        if fingerprint in seen_images:
+            continue
+        seen_images.add(fingerprint)
+        analysis = engine.analyze_frame(image_bytes)
+        if analysis.errors:
+            rejected_codes.extend(analysis.errors)
+            continue
+        if not analysis.faces:
+            rejected_codes.append("NO_FACE")
+            continue
+        if len(analysis.faces) != 1:
+            rejected_codes.append("MULTIPLE_FACES")
+            continue
+
+        face = analysis.faces[0]
+        if face.errors:
+            if (
+                face.errors == ["IMAGE_TOO_BLURRY"]
+                and face.blur_ratio is not None
+                and face.blur_ratio >= settings.face_blur_consensus_ratio
+            ):
+                if face.quality_score is None or face.quality_score < settings.face_min_quality_score:
+                    rejected_codes.append("LOW_IMAGE_QUALITY")
+                elif face.embedding is None:
+                    rejected_codes.append("EMBEDDING_EXTRACTION_FAILED")
+                else:
+                    borderline_frames.append(
+                        (
+                            image_bytes,
+                            face.embedding,
+                            face.quality_score,
+                            face.blur_ratio,
+                        )
+                    )
+            else:
+                rejected_codes.extend(face.errors)
+            continue
+
+        if face.quality_score is None or face.quality_score < settings.face_min_quality_score:
+            rejected_codes.append("LOW_IMAGE_QUALITY")
+        elif face.embedding is None:
+            rejected_codes.append("EMBEDDING_EXTRACTION_FAILED")
+        else:
+            clean_frames.append(
+                (
+                    image_bytes,
+                    face.embedding,
+                    face.quality_score,
+                    face.blur_ratio or 0.0,
+                )
+            )
+
+    if clean_frames:
+        _, embedding, quality_score, _ = max(
+            clean_frames,
+            key=lambda item: (item[2], item[3]),
+        )
+        return RecognitionResult(1, quality_score, None, embedding=embedding), 1, False
+
+    if not borderline_frames:
+        error_code = next(
+            (
+                code
+                for code in (
+                    "IMAGE_TOO_BLURRY",
+                    "BAD_EXPOSURE",
+                    "FACE_TOO_SMALL",
+                    "LOW_IMAGE_QUALITY",
+                    "EMBEDDING_EXTRACTION_FAILED",
+                    "MULTIPLE_FACES",
+                    "NO_FACE",
+                    "INVALID_IMAGE",
+                )
+                if code in rejected_codes
+            ),
+            "IMAGE_TOO_BLURRY",
+        )
+        raise APIError(422, error_code, "No enrollment frame passed the quality checks.")
+
+    similarity_threshold = max(
+        settings.face_match_threshold,
+        settings.face_enrollment_consistency_threshold,
+    )
+    consistent_groups: list[tuple[int, ...]] = []
+    frame_count = len(borderline_frames)
+    for group_size in range(1, frame_count + 1):
+        for group in combinations(range(frame_count), group_size):
+            if all(
+                cosine_similarity(borderline_frames[left][1], borderline_frames[right][1])
+                >= similarity_threshold
+                for left, right in combinations(group, 2)
+            ):
+                consistent_groups.append(group)
+
+    maximal_groups = [
+        group
+        for group in consistent_groups
+        if not any(
+            len(other) > len(group) and set(group).issubset(other)
+            for other in consistent_groups
+        )
+    ]
+    maximal_groups.sort(
+        key=lambda group: (
+            len(group),
+            sum(borderline_frames[index][3] for index in group) / len(group),
+        ),
+        reverse=True,
+    )
+    winning_group = maximal_groups[0] if maximal_groups else ()
+    runner_up_size = len(maximal_groups[1]) if len(maximal_groups) > 1 else 0
+    required_frame_count = max(3, math.ceil(frame_count * 0.60))
+    if (
+        len(winning_group) < required_frame_count
+        or len(winning_group) - runner_up_size < 2
+    ):
+        raise APIError(
+            422,
+            "IMAGE_TOO_BLURRY",
+            "Enrollment needs at least three distinct, consistent borderline frames.",
+        )
+
+    selected_frames = [borderline_frames[index] for index in winning_group]
+    profile_embedding = engine.create_profile([frame[1] for frame in selected_frames])
+    quality_score = min(frame[2] for frame in selected_frames)
+    return (
+        RecognitionResult(1, quality_score, None, embedding=profile_embedding),
+        len(selected_frames),
+        True,
+    )
 
 
 def recognition_error_code(errors: list[str], detected_face_count: int) -> str:
@@ -1167,6 +1357,9 @@ async def add_enrollment_sample(
         raise APIError(409, "ENROLLMENT_SESSION_CLOSED", "Enrollment session is closed or expired.")
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     payload: EnrollmentSampleCreate | None = None
+    batch_frames: list[bytes] | None = None
+    accepted_frame_count = 1
+    blur_consensus = False
     if settings.face_engine == "mock":
         if content_type != "application/json":
             raise APIError(
@@ -1183,24 +1376,43 @@ async def add_enrollment_sample(
         depth_available = payload.depth_available
         depth_quality_score = payload.depth_quality_score
     else:
-        if content_type not in IMAGE_CONTENT_TYPES:
+        if content_type == "multipart/form-data":
+            selected_pose = pose_type.upper() if pose_type else None
+            if selected_pose not in {"FRONT", "LEFT", "RIGHT", "UP", "DOWN"}:
+                raise APIError(
+                    422,
+                    "INVALID_POSE_TYPE",
+                    "A valid pose_type query parameter is required.",
+                )
+            batch_frames = await read_enrollment_frame_batch(request, settings)
+            image_bytes = b""
+        elif content_type in IMAGE_CONTENT_TYPES:
+            selected_pose = pose_type.upper() if pose_type else None
+            if selected_pose not in {"FRONT", "LEFT", "RIGHT", "UP", "DOWN"}:
+                raise APIError(
+                    422,
+                    "INVALID_POSE_TYPE",
+                    "A valid pose_type query parameter is required.",
+                )
+            image_bytes = await read_limited_image(request, settings)
+        else:
             raise APIError(
                 415,
                 "BIOMETRIC_PAYLOAD_MODE_MISMATCH",
-                "OpenCV mode requires a raw image/jpeg or image/png body.",
+                "OpenCV mode requires a JPEG image or a multipart frame batch.",
             )
-        selected_pose = pose_type.upper() if pose_type else None
-        if selected_pose not in {"FRONT", "LEFT", "RIGHT", "UP", "DOWN"}:
-            raise APIError(
-                422,
-                "INVALID_POSE_TYPE",
-                "A valid pose_type query parameter is required.",
-            )
-        image_bytes = await read_limited_image(request, settings)
         depth_available = False
         depth_quality_score = None
 
-    result = engine.analyze_enrollment_sample(image_bytes)
+    if batch_frames is not None:
+        result, accepted_frame_count, blur_consensus = await run_in_threadpool(
+            analyze_enrollment_frame_batch,
+            engine,
+            settings,
+            batch_frames,
+        )
+    else:
+        result = engine.analyze_enrollment_sample(image_bytes)
     if result.detected_face_count != 1:
         code = recognition_error_code(result.errors, result.detected_face_count)
         raise APIError(422, code, "Exactly one face is required.")
@@ -1242,6 +1454,8 @@ async def add_enrollment_sample(
         "quality_score": float(sample.quality_score),
         "liveness_passed": (sample.liveness_passed if settings.liveness_mode != "none" else None),
         "engine": engine.engine_name,
+        "accepted_frame_count": accepted_frame_count,
+        "blur_consensus": blur_consensus,
     }
 
 
@@ -1304,24 +1518,16 @@ def complete_enrollment(
                 )
     embedding = engine.create_profile(descriptors)
     existing_profiles = db.scalars(
-        select(FaceProfile)
-        .join(Member, Member.id == FaceProfile.member_id)
-        .where(
-            Member.branch_id == member.branch_id,
-            FaceProfile.revoked_at.is_(None),
-            FaceProfile.enrollment_status == "ACTIVE",
+        select(FaceProfile).where(
             FaceProfile.model_name == engine.model_name,
             FaceProfile.model_version == engine.model_version,
             FaceProfile.embedding_dimension == engine.dimension,
         )
     ).all()
     for existing in existing_profiles:
-        existing_member = db.get(Member, existing.member_id)
-        if (
-            existing_member
-            and existing.member_id != member.id
-            and cosine_similarity(embedding, existing.embedding) >= 0.98
-        ):
+        if existing.member_id != member.id and cosine_similarity(
+            embedding, existing.embedding
+        ) >= settings.face_match_threshold:
             raise conflict(
                 "DUPLICATE_BIOMETRIC_REVIEW_REQUIRED",
                 "A similar profile exists and requires administrator review.",
@@ -1508,6 +1714,7 @@ async def analyze_live_camera_frame(
         registration = "UNREGISTERED"
         reason_code = detected.errors[0] if detected.errors else None
         matched_member: Member | None = None
+        candidate_member: Member | None = None
 
         if reason_code is None and (
             detected.quality_score is None or detected.quality_score < quality_threshold
@@ -1515,7 +1722,13 @@ async def analyze_live_camera_frame(
             reason_code = "LOW_IMAGE_QUALITY"
         if reason_code is None and detected.embedding is None:
             reason_code = "EMBEDDING_EXTRACTION_FAILED"
-        if reason_code is None and detected.embedding is not None:
+        borderline_blur = (
+            reason_code == "IMAGE_TOO_BLURRY"
+            and detected.embedding is not None
+            and detected.quality_score is not None
+            and detected.quality_score >= quality_threshold
+        )
+        if (reason_code is None or borderline_blur) and detected.embedding is not None:
             matches_by_member: dict[str, tuple[float, Member]] = {}
             for profile, member in profile_rows:
                 if (
@@ -1535,12 +1748,16 @@ async def analyze_live_camera_frame(
                     matches_by_member[member.id] = (score, member)
             matches = sorted(matches_by_member.values(), key=lambda item: item[0], reverse=True)
             if not matches or matches[0][0] < match_threshold:
-                reason_code = "IDENTITY_NOT_FOUND"
+                if reason_code is None:
+                    reason_code = "IDENTITY_NOT_FOUND"
             elif (
                 len(matches) > 1
                 and matches[0][0] - matches[1][0] < settings.face_match_ambiguity_margin
             ):
-                reason_code = "AMBIGUOUS_FACE_MATCH"
+                if reason_code is None:
+                    reason_code = "AMBIGUOUS_FACE_MATCH"
+            elif borderline_blur:
+                candidate_member = matches[0][1]
             else:
                 registration = "REGISTERED"
                 matched_member = matches[0][1]
@@ -1548,6 +1765,8 @@ async def analyze_live_camera_frame(
         response_faces.append(
             {
                 "bounding_box": {"x": x, "y": y, "width": width, "height": height},
+                "quality_score": detected.quality_score,
+                "blur_ratio": detected.blur_ratio,
                 "registration": registration,
                 "reason_code": reason_code,
                 "member": (
@@ -1556,6 +1775,14 @@ async def analyze_live_camera_frame(
                         "member_code": matched_member.member_code,
                     }
                     if matched_member
+                    else None
+                ),
+                "candidate_member": (
+                    {
+                        "full_name": candidate_member.full_name,
+                        "member_code": candidate_member.member_code,
+                    }
+                    if candidate_member
                     else None
                 ),
             }

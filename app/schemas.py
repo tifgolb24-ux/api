@@ -213,9 +213,12 @@ class LiveCameraMember(APIModel):
 
 class LiveCameraFace(APIModel):
     bounding_box: FaceBoundingBox
+    quality_score: float | None = None
+    blur_ratio: float | None = None
     registration: Literal["REGISTERED", "UNREGISTERED"]
     reason_code: str | None = None
     member: LiveCameraMember | None = None
+    candidate_member: LiveCameraMember | None = None
 
 
 class LiveCameraFrameResponse(APIModel):
