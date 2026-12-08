@@ -323,6 +323,67 @@ def recognition_error_code(errors: list[str], detected_face_count: int) -> str:
     return "LOW_IMAGE_QUALITY"
 
 
+def analyze_live_camera_sequence(
+    engine: FaceRecognitionEngine,
+    settings: Settings,
+    images: list[bytes],
+) -> dict[str, Any]:
+    liveness_scores: list[float] = []
+    nose_positions: list[float] = []
+    seen_frames: set[str] = set()
+
+    for image_bytes in images:
+        fingerprint = hashlib.sha256(image_bytes).hexdigest()
+        if fingerprint in seen_frames:
+            continue
+        seen_frames.add(fingerprint)
+        analysis = engine.analyze_frame(image_bytes)
+        if analysis.errors or len(analysis.faces) != 1:
+            return {
+                "passed": False,
+                "reason_code": "LIVENESS_CHALLENGE_FAILED",
+            }
+
+        face = analysis.faces[0]
+        if face.liveness_score is None:
+            raise APIError(
+                503,
+                "ANTI_SPOOF_UNAVAILABLE",
+                "The anti-spoof model did not return a liveness score.",
+            )
+        liveness_scores.append(face.liveness_score)
+        if face.nose_x_ratio is not None:
+            nose_positions.append(face.nose_x_ratio)
+
+    minimum_live_frames = min(
+        len(liveness_scores),
+        max(3, math.ceil(len(liveness_scores) * 0.75)),
+    )
+    live_frame_count = sum(
+        score >= settings.face_anti_spoof_min_real_score for score in liveness_scores
+    )
+    if live_frame_count < minimum_live_frames:
+        return {
+            "passed": False,
+            "reason_code": "FACE_NOT_REAL",
+        }
+    if len(liveness_scores) < 4:
+        return {
+            "passed": False,
+            "reason_code": "LIVENESS_CHALLENGE_FAILED",
+        }
+    if len(nose_positions) < 4 or max(nose_positions) - min(nose_positions) < 0.06:
+        return {
+            "passed": False,
+            "reason_code": "LIVENESS_CHALLENGE_FAILED",
+        }
+    return {
+        "passed": True,
+        "reason_code": None,
+        "challenge": "TURN_HEAD",
+    }
+
+
 def user_data(user: User) -> dict[str, Any]:
     return {
         "id": user.id,
@@ -1794,6 +1855,73 @@ async def analyze_live_camera_frame(
         "face_count": len(response_faces),
         "faces": response_faces,
     }
+
+
+@router.post("/live-camera/sequence")
+async def verify_live_camera_sequence(
+    request: Request,
+    branch_id: str | None = Query(default=None),
+    user: User = Depends(require_roles(*STAFF_ROLES)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(app_settings),
+    engine: FaceRecognitionEngine = Depends(face_recognition_engine),
+) -> dict[str, Any]:
+    selected_branch_id = branch_id or user.branch_id
+    if not selected_branch_id:
+        raise APIError(422, "BRANCH_REQUIRED", "A branch must be selected for liveness checks.")
+    ensure_branch_access(user, selected_branch_id)
+    branch = db.get(Branch, selected_branch_id)
+    if branch is None:
+        raise not_found("Branch")
+    if not branch.is_active:
+        raise APIError(409, "BRANCH_INACTIVE", "The selected branch is inactive.")
+    if engine.engine_name != "opencv_sface":
+        raise APIError(
+            409,
+            "LIVE_CAMERA_ENGINE_UNAVAILABLE",
+            "Live camera liveness checks require the OpenCV SFace engine.",
+        )
+    rate_limiter.check(
+        f"live-camera:{user.id}:{selected_branch_id}",
+        settings.live_camera_rate_limit,
+        settings.rate_limit_window_seconds,
+    )
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "multipart/form-data":
+        raise APIError(415, "INVALID_IMAGE_TYPE", "A multipart frame batch is required.")
+
+    form = await request.form(
+        max_files=8,
+        max_fields=0,
+        max_part_size=settings.max_sample_bytes,
+    )
+    try:
+        uploads = form.getlist("frames[]") or form.getlist("frames")
+        if not 4 <= len(uploads) <= 8:
+            raise APIError(
+                422,
+                "INVALID_FRAME_COUNT",
+                "Four to eight frames are required for face liveness verification.",
+            )
+        images: list[bytes] = []
+        total_size = 0
+        for upload in uploads:
+            if not isinstance(upload, StarletteUploadFile) or upload.content_type != "image/jpeg":
+                raise APIError(415, "INVALID_IMAGE_TYPE", "Liveness frames must be JPEG images.")
+            image_bytes = await upload.read(settings.max_sample_bytes + 1)
+            if not image_bytes or len(image_bytes) > settings.max_sample_bytes:
+                raise APIError(413, "IMAGE_TOO_LARGE", "A liveness frame exceeds the limit.")
+            if not image_bytes.startswith(b"\xff\xd8\xff"):
+                raise APIError(422, "INVALID_IMAGE", "A liveness frame is not a valid JPEG.")
+            total_size += len(image_bytes)
+            if total_size > settings.max_sample_bytes * 8:
+                raise APIError(413, "IMAGE_TOO_LARGE", "Liveness frame batch exceeds the limit.")
+            images.append(image_bytes)
+    finally:
+        await form.close()
+
+    result = await run_in_threadpool(analyze_live_camera_sequence, engine, settings, images)
+    return result
 
 
 @router.post("/kiosk/sessions", status_code=201)

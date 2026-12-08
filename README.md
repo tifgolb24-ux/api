@@ -8,6 +8,7 @@ Python 3.13 FastAPI backend for branch-scoped membership and local RGB biometric
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+python -m app.download_models
 alembic upgrade head
 python -m app.seed
 uvicorn app.main:app --reload
@@ -22,18 +23,27 @@ MySQL service. The Laravel website has a separate Hostinger database configured 
 API documentation is available at `/docs`. The demo password for all staff accounts is
 `GymDemo123!`; change all secrets before production use.
 
-Local development defaults to `FACE_ENGINE=opencv_sface`, using the checked-in YuNet and SFace
-ONNX files under `runtime-models/`. Startup verifies both configured paths and SHA-256 hashes.
+Local development defaults to `FACE_ENGINE=opencv_sface`, using the checked-in YuNet, SFace, and
+MiniFASNet ONNX files under `runtime-models/`. Startup verifies configured paths and SHA-256 hashes.
 `GET /health/model` reports the loaded model metadata, and readiness returns HTTP 503 when the
 engine cannot be initialized. SFace matching defaults to a conservative cosine threshold of
 `0.50` and should still be calibrated using representative, consented local data.
+
+Face scans also use MiniFASNetV2 presentation-attack detection and ask the person to move their
+head while eight webcam or ESP32-CAM frames are captured. A photo/screen prediction or missing
+head movement denies check-in. This is a risk-reduction measure, not a guarantee against every
+spoof or replay; validate thresholds using the installed camera and real operating conditions.
+The ONNX model is a conversion of
+[Silent-Face-Anti-Spoofing](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing) from the
+[ONNX conversion project](https://github.com/QingHeYang/Silent-Face-Anti-Spoofing-onnx), distributed
+under Apache-2.0. Its license is included at `licenses/MiniFASNet-Apache-2.0.txt`.
 
 Real enrollment sample requests use a raw `image/jpeg` or `image/png` body and a `pose_type`
 query parameter. Real kiosk check-ins use the same raw body plus `X-Kiosk-Session` and
 `Idempotency-Key` headers; device authentication headers remain required. Images are decoded in
 memory and are never persisted. Temporary enrollment embeddings are cleared after profile
-creation. `LIVENESS_MODE=none` performs no liveness check and records no fabricated score; YuNet
-and SFace are not presentation-attack detection.
+creation. For OpenCV recognition, MiniFASNet PAD runs independently of `LIVENESS_MODE`; YuNet and
+SFace alone do not provide presentation-attack detection.
 
 Demo logins: `superadmin@gym.local`, `admin@gym.local`, and `reception@gym.local`.
 The seeded kiosk uses code `KIOSK-001` and the configured `DEVICE_SHARED_SECRET`.
@@ -48,6 +58,7 @@ Mock check-in tags include `member-demo-active`, `member-demo-expired`,
 ```powershell
 pytest
 ruff check .
+python -m app.download_models
 alembic upgrade head
 python -m app.seed
 uvicorn app.main:app --host 0.0.0.0 --port 8000

@@ -13,6 +13,11 @@ MODELS = {
         "face_recognition_sface_2021dec.onnx",
         "0BA9FBFA01B5270C96627C4EF784DA859931E02F04419C829E83484087C34E79",
     ),
+    "2.7_80x80_MiniFASNetV2.onnx": (
+        "https://raw.githubusercontent.com/QingHeYang/Silent-Face-Anti-Spoofing-onnx/"
+        "584d4421d7ac42c59e640796f46e886b0095367a/onnx/2.7_80x80_MiniFASNetV2.onnx",
+        "0CBE5CAEC95C31DE9D2EF845CB85407D76AECD1B6A2C0E343F7D35306BFBCCB8",
+    ),
 }
 
 

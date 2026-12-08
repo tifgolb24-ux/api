@@ -131,6 +131,7 @@ class CheckinStateMachine:
             "IMAGE_TOO_BLURRY",
             "BAD_EXPOSURE",
             "LOW_IMAGE_QUALITY",
+            "FACE_NOT_REAL",
         }:
             return self._deny(first_error, idempotency_key, result=result)
         if result.quality_score is None or result.quality_score < self.min_quality_score:
@@ -311,6 +312,7 @@ PUBLIC_MESSAGES = {
     "MEMBERSHIP_SUSPENDED": "Membership tidak dapat digunakan. Silakan hubungi resepsionis.",
     "DUPLICATE_CHECKIN": "Anda baru saja melakukan check-in.",
     "LIVENESS_FAILED": "Verifikasi wajah gagal. Silakan coba kembali.",
+    "FACE_NOT_REAL": "Terdeteksi bukan wajah asli. Scan wajah secara langsung.",
     "DEVICE_INACTIVE": "Perangkat tidak tersedia.",
 }
 

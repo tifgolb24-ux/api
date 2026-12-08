@@ -17,6 +17,7 @@ from app.config import Settings
 from app.database import SessionLocal
 from app.main import create_app
 from app.models import Branch, CheckinAttempt, FaceEnrollmentSample, FaceProfile, Member, User
+from app.routes import analyze_live_camera_sequence
 from app.seed import seed_database
 
 
@@ -39,6 +40,24 @@ class DeterministicSFaceEngine:
         return RecognitionResult(1, 0.95, None, embedding=embedding)
 
     def analyze_frame(self, image_bytes: bytes) -> FrameAnalysisResult:
+        if image_bytes.startswith(b"\xff\xd8\xffsequence-"):
+            _, kind, step_text = image_bytes[3:].decode().split("-")
+            step = int(step_text)
+            score = 0.1 if kind == "photo" else 0.95
+            nose_x_ratio = 0.02 + step * 0.025 if kind == "live" else 0.02
+            return FrameAnalysisResult(
+                640,
+                480,
+                faces=[
+                    DetectedFaceResult(
+                        (60, 70, 160, 210),
+                        0.95,
+                        [1.0, 0.0, 0.0, 0.0],
+                        liveness_score=score,
+                        nose_x_ratio=nose_x_ratio,
+                    )
+                ],
+            )
         if image_bytes == b"no-face":
             return FrameAnalysisResult(640, 480)
         if image_bytes == b"malformed":
@@ -433,6 +452,19 @@ def test_opencv_engine_rejects_generated_malformed_bytes_and_reports_models():
     assert health["status"] == "ready"
     assert health["embedding_dimension"] == 128
     assert health["models"]["detection"]["sha256"].startswith("8F2383E4")
+    assert health["liveness"]["supported"] is True
+    assert health["liveness"]["model"] == "MiniFASNetV2"
+    assert health["models"]["anti_spoof"]["sha256"].startswith("0CBE5CAE")
+
+
+def test_opencv_anti_spoof_model_returns_real_probability():
+    engine = OpenCvSFaceEngine(Settings())
+    image = engine.np.full((240, 240, 3), 127, dtype=engine.np.uint8)
+    face = [60, 70, 80, 100, 80, 100, 120, 100, 100, 120, 85, 145, 115, 145, 0.99]
+
+    score = engine._anti_spoof_score(image, face)
+
+    assert 0.0 <= score <= 1.0
 
 
 def test_embedding_math_rejects_non_finite_and_zero_vectors():
@@ -441,6 +473,66 @@ def test_embedding_math_rejects_non_finite_and_zero_vectors():
     assert cosine_similarity([0.0, 0.0], [1.0, 0.0]) == -1.0
     with pytest.raises(ValueError, match="finite"):
         normalized_average([[float("inf"), 0.0]])
+
+
+def test_live_camera_sequence_rejects_photos_and_requires_head_movement(real_client):
+    _, settings, engine = real_client
+    photos = [b"\xff\xd8\xffsequence-photo-"+str(index).encode() for index in range(8)]
+    photo_result = analyze_live_camera_sequence(engine, settings, photos)
+    assert photo_result["passed"] is False
+    assert photo_result["reason_code"] == "FACE_NOT_REAL"
+
+    repeated_photo = [b"\xff\xd8\xffsequence-photo-0"] * 8
+    repeated_result = analyze_live_camera_sequence(engine, settings, repeated_photo)
+    assert repeated_result["passed"] is False
+    assert repeated_result["reason_code"] == "FACE_NOT_REAL"
+
+    still_frames = [b"\xff\xd8\xffsequence-still-"+str(index).encode() for index in range(8)]
+    still_result = analyze_live_camera_sequence(engine, settings, still_frames)
+    assert still_result["passed"] is False
+    assert still_result["reason_code"] == "LIVENESS_CHALLENGE_FAILED"
+
+    live_frames = [b"\xff\xd8\xffsequence-live-"+str(index).encode() for index in range(8)]
+    live_result = analyze_live_camera_sequence(engine, settings, live_frames)
+    assert live_result["passed"] is True
+    assert live_result["challenge"] == "TURN_HEAD"
+
+
+def test_live_camera_sequence_endpoint_reports_spoof_and_challenge_failures(real_client):
+    client, _, _ = real_client
+    headers = admin_headers(client)
+
+    def submit_sequence(kind: str):
+        return client.post(
+            "/api/v1/live-camera/sequence",
+            headers=headers,
+            files=[
+                (
+                    "frames[]",
+                    (
+                        f"frame-{index}.jpg",
+                        b"\xff\xd8\xffsequence-"+kind.encode()+b"-"+str(index).encode(),
+                        "image/jpeg",
+                    ),
+                )
+                for index in range(8)
+            ],
+        )
+
+    spoof = submit_sequence("photo")
+    assert spoof.status_code == 200, spoof.text
+    assert spoof.json()["passed"] is False
+    assert spoof.json()["reason_code"] == "FACE_NOT_REAL"
+
+    no_movement = submit_sequence("still")
+    assert no_movement.status_code == 200, no_movement.text
+    assert no_movement.json()["passed"] is False
+    assert no_movement.json()["reason_code"] == "LIVENESS_CHALLENGE_FAILED"
+
+    live = submit_sequence("live")
+    assert live.status_code == 200, live.text
+    assert live.json()["passed"] is True
+    assert live.json()["challenge"] == "TURN_HEAD"
 
 
 def test_live_camera_identifies_multiple_faces_without_creating_checkins(real_client):

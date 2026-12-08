@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     face_recognition_model_sha256: str = (
         "0BA9FBFA01B5270C96627C4EF784DA859931E02F04419C829E83484087C34E79"
     )
+    face_anti_spoof_model_path: str = "runtime-models/2.7_80x80_MiniFASNetV2.onnx"
+    face_anti_spoof_model_sha256: str = (
+        "0CBE5CAEC95C31DE9D2EF845CB85407D76AECD1B6A2C0E343F7D35306BFBCCB8"
+    )
+    face_anti_spoof_min_real_score: float = 0.50
     face_match_threshold: float = 0.50
     face_match_ambiguity_margin: float = 0.05
     face_enrollment_consistency_threshold: float = 0.45
@@ -79,6 +84,7 @@ class Settings(BaseSettings):
         "face_match_threshold",
         "face_match_ambiguity_margin",
         "face_enrollment_consistency_threshold",
+        "face_anti_spoof_min_real_score",
         "face_min_quality_score",
         "liveness_min_score",
         "depth_min_score",
@@ -99,6 +105,13 @@ class Settings(BaseSettings):
     def positive_match_threshold(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("face_match_threshold must be greater than zero")
+        return value
+
+    @field_validator("face_anti_spoof_min_real_score")
+    @classmethod
+    def positive_anti_spoof_threshold(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("face_anti_spoof_min_real_score must be greater than zero")
         return value
 
     @field_validator("face_blur_threshold")

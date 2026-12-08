@@ -31,6 +31,8 @@ class DetectedFaceResult:
     embedding: list[float] | None = None
     errors: list[str] = field(default_factory=list)
     blur_ratio: float | None = None
+    liveness_score: float | None = None
+    nose_x_ratio: float | None = None
 
 
 @dataclass
@@ -146,6 +148,7 @@ class MockFaceRecognitionEngine:
                 quality_score=result.quality_score,
                 embedding=result.embedding,
                 errors=result.errors,
+                liveness_score=result.liveness_score,
             )
             for index in range(result.detected_face_count)
         ]
@@ -205,6 +208,12 @@ class OpenCvSFaceEngine:
                 settings.yunet_top_k,
             )
             self.recognizer = cv2.FaceRecognizerSF.create(str(self.recognition_path), "")
+            self.anti_spoof_path = self._validated_model(
+                settings.face_anti_spoof_model_path,
+                settings.face_anti_spoof_model_sha256,
+                "MiniFASNet anti-spoof",
+            )
+            self.anti_spoof_model = cv2.dnn.readNetFromONNX(str(self.anti_spoof_path))
         except cv2.error as exc:
             raise RuntimeError(f"Could not load OpenCV face models: {exc}") from exc
 
@@ -292,6 +301,7 @@ class OpenCvSFaceEngine:
                                 errors = ["EMBEDDING_EXTRACTION_FAILED"]
                             else:
                                 embedding = (feature / norm).astype(float).tolist()
+                liveness_score = self._anti_spoof_score(image, face)
                 results.append(
                     DetectedFaceResult(
                         bounding_box=self._bounding_box(image, face),
@@ -299,6 +309,8 @@ class OpenCvSFaceEngine:
                         embedding=embedding,
                         errors=errors,
                         blur_ratio=blur / self.settings.face_blur_threshold,
+                        liveness_score=liveness_score,
+                        nose_x_ratio=self._nose_x_ratio(face),
                     )
                 )
         return FrameAnalysisResult(width, height, faces=results)
@@ -344,6 +356,7 @@ class OpenCvSFaceEngine:
                 feature = self.recognizer.feature(aligned).reshape(-1).astype(self.np.float32)
             except self.cv2.error:
                 return RecognitionResult(1, quality, None, errors=["INVALID_IMAGE"])
+            liveness_score = self._anti_spoof_score(image, face)
 
         if feature.size != self.dimension or not self.np.isfinite(feature).all():
             return RecognitionResult(1, quality, None, errors=["EMBEDDING_EXTRACTION_FAILED"])
@@ -351,7 +364,62 @@ class OpenCvSFaceEngine:
         if norm <= 0:
             return RecognitionResult(1, quality, None, errors=["EMBEDDING_EXTRACTION_FAILED"])
         embedding = (feature / norm).astype(float).tolist()
-        return RecognitionResult(1, quality, None, embedding=embedding)
+        errors = (
+            ["FACE_NOT_REAL"]
+            if liveness_score < self.settings.face_anti_spoof_min_real_score
+            else []
+        )
+        return RecognitionResult(
+            1,
+            quality,
+            liveness_score,
+            embedding=embedding,
+            errors=errors,
+        )
+
+    def _anti_spoof_score(self, image: Any, face: Any) -> float:
+        height, width = image.shape[:2]
+        x, y, box_width, box_height = (float(value) for value in face[:4])
+        if width < 2 or height < 2 or box_width <= 0 or box_height <= 0:
+            raise RuntimeError("Could not crop a face for anti-spoof analysis.")
+        scale = min(2.7, (width - 1) / box_width, (height - 1) / box_height)
+        crop_width, crop_height = box_width * scale, box_height * scale
+        center_x, center_y = x + box_width / 2, y + box_height / 2
+        x1, y1 = center_x - crop_width / 2, center_y - crop_height / 2
+        x2, y2 = center_x + crop_width / 2, center_y + crop_height / 2
+        if x1 < 0:
+            x2 -= x1
+            x1 = 0
+        if y1 < 0:
+            y2 -= y1
+            y1 = 0
+        if x2 > width - 1:
+            x1 -= x2 - width + 1
+            x2 = width - 1
+        if y2 > height - 1:
+            y1 -= y2 - height + 1
+            y2 = height - 1
+        left, top, right, bottom = int(x1), int(y1), int(x2), int(y2)
+        crop = image[top : bottom + 1, left : right + 1]
+        if crop.size == 0:
+            raise RuntimeError("Could not crop a face for anti-spoof analysis.")
+        resized = self.cv2.resize(crop, (80, 80)).astype(self.np.float32)
+        model_input = self.np.transpose(resized, (2, 0, 1))[self.np.newaxis, ...]
+        self.anti_spoof_model.setInput(model_input)
+        logits = self.anti_spoof_model.forward().reshape(-1)
+        if logits.size != 3 or not self.np.isfinite(logits).all():
+            raise RuntimeError("MiniFASNet returned an invalid anti-spoof prediction.")
+        exponentials = self.np.exp(logits - self.np.max(logits))
+        probabilities = exponentials / self.np.sum(exponentials)
+        return float(probabilities[1])
+
+    @staticmethod
+    def _nose_x_ratio(face: Any) -> float | None:
+        _, _, width, _ = (float(value) for value in face[:4])
+        if width <= 0 or len(face) < 10:
+            return None
+        eye_center_x = (float(face[4]) + float(face[6])) / 2
+        return (float(face[8]) - eye_center_x) / width
 
     def _quality(self, image: Any, face: Any) -> tuple[float, list[str], float]:
         height, width = image.shape[:2]
@@ -423,7 +491,11 @@ class OpenCvSFaceEngine:
             "model_version": self.model_version,
             "embedding_dimension": self.dimension,
             "opencv_version": self.cv2.__version__,
-            "liveness": {"mode": self.settings.liveness_mode, "supported": False},
+            "liveness": {
+                "mode": "silent_anti_spoof",
+                "supported": True,
+                "model": "MiniFASNetV2",
+            },
             "models": {
                 "detection": {
                     "path": str(self.detection_path),
@@ -432,6 +504,10 @@ class OpenCvSFaceEngine:
                 "recognition": {
                     "path": str(self.recognition_path),
                     "sha256": self.settings.face_recognition_model_sha256.upper(),
+                },
+                "anti_spoof": {
+                    "path": str(self.anti_spoof_path),
+                    "sha256": self.settings.face_anti_spoof_model_sha256.upper(),
                 },
             },
         }
